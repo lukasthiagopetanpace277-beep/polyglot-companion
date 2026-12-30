@@ -1,0 +1,93 @@
+name: Android Signed Release APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-signed-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-signed-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-signed-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android API 35 and build tools
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.9"
+
+      - name: Compile release APK
+        run: gradle --no-daemon --stacktrace -p android assembleRelease
+
+      - name: Sign release APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_IN="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          APK_OUT="android/app/build/outputs/apk/release/polyglot-companion-release-signed.apk"
+          KS="$RUNNER_TEMP/polyglot-release.jks"
+
+          if [[ -n "${KEYSTORE_B64:-}" && -n "${KEYSTORE_PASSWORD:-}" && -n "${KEY_ALIAS:-}" && -n "${KEY_PASSWORD:-}" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KS"
+            echo "Signing with the repository's persistent release key."
+          else
+            echo "::warning::Release secrets are not fully configured. Creating a temporary signing key for this build only; this APK cannot be updated with a later build signed by a different temporary key."
+            KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            KEY_ALIAS="polyglot-companion-temporary"
+            keytool -genkeypair -noprompt -v \
+              -keystore "$KS" \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASSWORD" \
+              -keyalg RSA -keysize 3072 -validity 3650 \
+              -dname "CN=Polyglot Companion Temporary, OU=Development, O=Polyglot, L=Unknown, ST=Unknown, C=BR"
+          fi
+
+          apksigner sign \
+            --ks "$KS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out "$APK_OUT" \
+            "$APK_IN"
+          apksigner verify --verbose "$APK_OUT"
+          rm -f "$KS"
+          echo "apk_path=$APK_OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-companion-signed-release-apk
+          path: ${{ steps.sign.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 14
